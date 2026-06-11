@@ -604,9 +604,48 @@ class MatlabKernel(Kernel):
 
     def _export_figures(self):
         if (self._has_console_frontend
-                or not len(self._call("get", 0., "children"))
                 or not self._call("which", "imatlab_export_fig")):
             return
+
+        # Check if there are any figures at all
+        children = self._call("get", 0., "children")
+        if not len(children):
+            return
+
+        self._debug(f"Found {len(children)} figure(s)")
+
+        # Check if we're using a print-based exporter that requires desktop
+        exporter = self._call("getenv", "IMATLAB_FIGURE_EXPORTER")
+        self._debug(f"Figure exporter: {exporter}")
+
+        # Print-based exporters (print-png, print-jpeg, print-svg) require the desktop
+        # to be visible in R2025a+, otherwise MATLAB's print() hangs in drawnowSyncPreparation
+        # Only show desktop if there are actually figures to export
+        if exporter and exporter.startswith("print-") and len(children) > 0:
+            self._debug("Print-based exporter with figures detected, checking MATLAB version...")
+            try:
+                # Check if MATLAB is R2025a or newer
+                # Note: isMATLABReleaseOlderThan is not a builtin, so call it directly
+                is_older = self._engine.isMATLABReleaseOlderThan("R2025a")
+                self._debug(f"isMATLABReleaseOlderThan('R2025a'): {is_older}")
+
+                if not is_older:  # R2025a or newer
+                    self._debug("R2025a or newer detected, checking desktop visibility...")
+                    # Check if desktop is already visible
+                    is_visible = self._engine.is_desktop_visible()
+                    self._debug(f"Desktop visible: {is_visible}")
+
+                    if not is_visible:
+                        self._debug("Showing desktop for figure export...")
+                        self._engine.desktop(nargout=0, background=True)
+                        # Give MATLAB a moment to initialize the desktop/graphics system
+                        time.sleep(0.5)
+                        self._debug("Desktop shown")
+                else:
+                    self._debug("MATLAB version older than R2025a, skipping desktop check")
+            except Exception as e:
+                self._debug(f"Warning: Failed to ensure desktop visibility: {e}")
+
         with TemporaryDirectory() as tmpdir:
             cwd = self._call("cd")
             try:
