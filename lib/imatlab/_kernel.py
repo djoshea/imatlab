@@ -332,7 +332,58 @@ class MatlabKernel(Kernel):
         self._engine.addpath(self._temp_func_dir, "-begin", nargout=0)
         self.log.error("Added temp function directory to MATLAB path")
 
+        # Expose kernel/runtime locations to MATLAB so imatlab_status can report them.
+        kernel_path = str(Path(sys.modules[__name__.split(".")[0]].__file__).parent)
+        self._engine.setenv("IMATLAB_KERNEL_PATH", kernel_path, nargout=0)
+        self._engine.setenv("IMATLAB_PYTHON_EXE", sys.executable, nargout=0)
+
+        self._setup_completions()
+
         self._do_execute_first = True
+
+    def _setup_completions(self):
+        """Locate the MathWorks language-server `+matlabls` package and add it
+        to MATLAB's path so that tab completion works.
+
+        MATLAB R2025+ removed `com.mathworks.jmi.MatlabMCR.mtFindAllTabCompletions`
+        (the API previously used here). The replacement,
+        `matlabls.internal.getCompletionsData`, ships with the MathWorks VS Code
+        extension `mathworks.language-matlab` rather than with MATLAB itself.
+        """
+        self._completions_available = False
+        candidates = []
+        env_path = os.environ.get("IMATLAB_LANGSERVER_PATH")
+        if env_path:
+            candidates.append(Path(env_path))
+        for ext_root in (Path.home() / ".vscode" / "extensions",
+                         Path.home() / ".vscode-insiders" / "extensions",
+                         Path.home() / ".cursor" / "extensions"):
+            if ext_root.is_dir():
+                candidates.extend(sorted(
+                    ext_root.glob("mathworks.language-matlab-*/server/matlab"),
+                    reverse=True))
+        chosen = None
+        status = "not found"
+        for p in candidates:
+            if (p / "+matlabls" / "+internal" / "getCompletionsData.p").is_file():
+                try:
+                    self._engine.addpath(str(p), "-end", nargout=0)
+                    self._completions_available = True
+                    chosen = p
+                    status = "enabled"
+                    self.log.error("Tab completion enabled via matlabls at %s", p)
+                    break
+                except Exception as e:
+                    status = f"error: {e}"
+                    self.log.error("Failed to addpath %s for completions: %s", p, e)
+        if not self._completions_available:
+            self.log.error(
+                "Tab completion disabled: matlabls package not found "
+                "(install the MathWorks VS Code extension or set "
+                "IMATLAB_LANGSERVER_PATH)")
+        self._engine.setenv(
+            "IMATLAB_COMPLETIONS_PATH", str(chosen) if chosen else "", nargout=0)
+        self._engine.setenv("IMATLAB_COMPLETIONS_STATUS", status, nargout=0)
 
     def _send_stream(self, stream, text):
         self.send_response(self.iopub_socket,
@@ -709,22 +760,47 @@ class MatlabKernel(Kernel):
             "metadata": {},
         }
 
-        if cursor_pos > 0:
+        if cursor_pos > 0 and getattr(self, "_completions_available", False):
             try:
-                # Use MATLAB's built-in tab completion:
-                # String[] MatlabMCR.mtFindAllTabCompletions(String, int, int)
-                #
-                # This directly returns a list of completions.  It returns the
-                # *previously computed* list of completions for a zero-length
-                # input, so only handle the non-zero length case.
-                completions = self._eval(
-                    "cell(com.mathworks.jmi.MatlabMCR().mtFindAllTabCompletions"
-                    "('{}', {}, 0))"
-                    .format(code.replace("'", "''"), cursor_pos))
+                # Use the MathWorks language-server completion API. The Java
+                # `mtFindAllTabCompletions` method used previously was removed
+                # in MATLAB R2025+. `matlabls.internal.getCompletionsData`
+                # returns a JSON string describing the available completions.
+                # Wrap in MATLAB try/catch so transient internal errors don't
+                # spam stderr on every keystroke.
+                escaped = code.replace("\\", "\\\\").replace("'", "''")
+                sink = StringIO()
+                result_json = self._engine.builtin(
+                    "eval",
+                    "try, c__ = matlabls.internal.getCompletionsData("
+                    "'{}', '', {}); catch, c__ = '{{}}'; end; c__"
+                    .format(escaped, cursor_pos),
+                    stdout=sink, stderr=sink)
+                data = json.loads(result_json) if result_json else {}
+                widget = data.get("widgetData") or {}
+                choices = widget.get("choices") or []
+                if isinstance(choices, dict):
+                    choices = [choices]
+                matches = []
+                seen = set()
+                for c in choices:
+                    raw = c.get("completion") or ""
+                    match_type = c.get("matchType")
+                    if match_type in ("folder", "filename", "codeSnippet"):
+                        text = c.get("displayString") or raw
+                    elif match_type == "messageId":
+                        text = (c.get("displayString") or raw).strip("'\"")
+                    else:
+                        # Strip the prefix before the last dot for non-path
+                        # items (mirrors the LSP TS behavior).
+                        dot = raw.rfind(".")
+                        text = raw[dot + 1:] if dot > 0 else raw
+                    if text and text not in seen:
+                        seen.add(text)
+                        matches.append(text)
                 reply["cursor_start"] -= len(re.search(r"\w*$", code).group())
-                reply["matches"] = completions
-            except Exception as e:
-                # Silently ignore completion errors
+                reply["matches"] = matches
+            except Exception:
                 pass
 
         return reply
