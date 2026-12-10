@@ -283,15 +283,36 @@ class MatlabKernel(Kernel):
 
         if os.name == "posix":
             with ExitStack() as stack:
+                # The drain threads outlive this scope, so the callbacks must
+                # not capture `self` strongly: that would pin the kernel and
+                # keep the weakref.finalize below from ever running, so fd 1/2
+                # would never be restored.
+                selfref = weakref.ref(self)
+                handles = {}
                 for name in ["stdout", "stderr"]:
                     stream = getattr(sys, "__{}__".format(name))
-                    def callback(data, *, _name=name, _stream=stream):
-                        if not self._silent:
-                            self._send_stream(
-                                _name, data.decode(_stream.encoding))
-                    stack.enter_context(
-                        _redirection.redirect(stream.fileno(), callback))
+                    try:
+                        stream_fd = stream.fileno()
+                    except Exception:
+                        continue  # --quiet, or a blackholed std stream.
+                    def callback(text, *, _name=name):
+                        kernel = selfref()
+                        if kernel is not None and not kernel._silent:
+                            kernel._send_stream(_name, text)
+                    handles[name] = stack.enter_context(
+                        _redirection.redirect(
+                            stream_fd, callback,
+                            encoding=getattr(stream, "encoding", None)
+                            or "utf-8",
+                            # ipykernel reroutes this handler to the raw dup'd
+                            # fd, so it bypasses the redirect we just installed.
+                            on_error=self.log.warning))
                 weakref.finalize(self, stack.pop_all().close)
+                # Keep any dying thread's traceback away from C stdio; see
+                # _redirection.install_safe_excepthook for why that matters.
+                if "stderr" in handles:
+                    _redirection.install_safe_excepthook(
+                        handles["stderr"].save_fd)
 
         self._dead_engines = []
         engine_name = os.environ.get("IMATLAB_CONNECT")
